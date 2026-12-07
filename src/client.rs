@@ -38,6 +38,53 @@ pub fn call(
     call_with_timeout(master, method, agent, params, 10_000)
 }
 
+/// Retries a call across transient daemon hiccups.
+///
+/// The daemon is a singleton that can be started lazily, restarted by an
+/// operator, or briefly busy behind its connection limit. Surfacing those as
+/// hard failures pushed agents into manual `sp daemon &` workarounds, so reads
+/// are retried with backoff. Mutating calls must not use this: a retried
+/// `claim` or `commit` could double-apply.
+pub fn call_retrying(
+    master: &Path,
+    method: &str,
+    agent: Option<&str>,
+    params: &Value,
+) -> Result<Value, ClientError> {
+    let mut delay = Duration::from_millis(50);
+    let mut last = None;
+    for attempt in 0..4 {
+        match call_with_timeout(master, method, agent, params.clone(), 10_000) {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient(&err) => {
+                last = Some(err);
+                if attempt < 3 {
+                    if !ping(master) {
+                        let _ = ensure_daemon(master);
+                    }
+                    std::thread::sleep(delay);
+                    delay *= 3;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last.unwrap_or_else(|| ClientError {
+        code: "SP_DAEMON_UNAVAILABLE".to_string(),
+        message: "daemon unavailable after retries".to_string(),
+    }))
+}
+
+fn is_transient(err: &ClientError) -> bool {
+    matches!(
+        err.code.as_str(),
+        "SP_TRANSPORT_TIMEOUT"
+            | "SP_TRANSPORT_ERROR"
+            | "SP_REPOSITORY_BUSY"
+            | "SP_DAEMON_UNAVAILABLE"
+    )
+}
+
 pub fn call_with_timeout(
     master: &Path,
     method: &str,

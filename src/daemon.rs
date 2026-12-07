@@ -66,7 +66,18 @@ pub struct Daemon {
     /// Advisory/mandatory path reservations announced before staging.
     path_claims: Vec<PathClaim>,
     next_path_claim_id: u64,
+    /// `has_unpreserved_work` shells out to git for every session, so the result
+    /// is memoised per agent. Recomputed at most once per `UNPRESERVED_TTL_MS`;
+    /// the value is advisory telemetry, not a coordination input.
+    unpreserved_cache: HashMap<String, (u64, bool)>,
+    /// Whether `config.json` existed at startup. `config.set` writes the file
+    /// before appending its WAL event, so a present file is authoritative and a
+    /// replayed `Config` event must not resurrect superseded settings.
+    config_from_disk: bool,
 }
+
+/// How long a `has_unpreserved_work` probe is reused before it is re-run.
+const UNPRESERVED_TTL_MS: u64 = 2_000;
 
 fn staged_contention(
     left: Option<&Vec<(String, Vec<String>)>>,
@@ -85,7 +96,8 @@ fn staged_contention(
 impl Daemon {
     fn new(master: &Path, token: String) -> Result<Self, String> {
         let config_path = workspace::config_path(master);
-        let config = if config_path.exists() {
+        let config_from_disk = config_path.exists();
+        let config = if config_from_disk {
             workspace::load_config(master)
         } else {
             let config = Config::default();
@@ -119,6 +131,8 @@ impl Daemon {
             pending_paths: HashMap::new(),
             path_claims: Vec::new(),
             next_path_claim_id: 1,
+            unpreserved_cache: HashMap::new(),
+            config_from_disk,
         };
         daemon.replay_wal();
         daemon.publish();
@@ -128,7 +142,11 @@ impl Daemon {
     fn replay_wal(&mut self) {
         for event in crate::ledger::replay(&workspace::wal_path(&self.master)) {
             match event {
-                WalEvent::Config { config } => self.config = config,
+                // Only adopt a replayed config when there is no file to trust;
+                // otherwise a hand-edited `config.json` would be silently
+                // overridden by the last `sp config` of a previous run.
+                WalEvent::Config { config } if !self.config_from_disk => self.config = config,
+                WalEvent::Config { .. } => {}
                 WalEvent::Session { session } => {
                     self.sessions.insert(session.agent.clone(), session);
                 }
@@ -216,22 +234,47 @@ impl Daemon {
         );
     }
 
+    /// Cached wrapper around `session::has_unpreserved_work`. Each probe spawns
+    /// two `git` subprocesses per session, and `snapshot()` runs on every RPC,
+    /// so an uncached probe turns a ping into a burst of process spawns under
+    /// the daemon mutex. The cached value lags reality by at most
+    /// `UNPRESERVED_TTL_MS`.
+    /// Renews an active session's lease in response to any agent-attributed RPC.
+    /// Deliberately does not persist or publish: this runs on every call, and
+    /// the renewal is re-derived from activity rather than being an event.
+    fn touch_agent(&mut self, agent: Option<&str>) {
+        let Some(agent) = agent else {
+            return;
+        };
+        if let Some(session) = self.sessions.get_mut(agent) {
+            if session.status == SessionStatus::Active {
+                session.last_heartbeat_ms = now_ms();
+            }
+        }
+    }
+
+    fn unpreserved(&mut self, session: &SessionRecord, now: u64) -> bool {
+        if let Some((at, value)) = self.unpreserved_cache.get(&session.agent) {
+            if now.saturating_sub(*at) < UNPRESERVED_TTL_MS {
+                return *value;
+            }
+        }
+        let value = session::has_unpreserved_work(&self.master, session);
+        self.unpreserved_cache
+            .insert(session.agent.clone(), (now, value));
+        value
+    }
+
     fn snapshot(&mut self) -> LedgerSnapshot {
         let now = now_ms();
         let timeout = self.config.lease_timeout_ms;
-        let mut sessions: Vec<SessionRecord> = self
-            .sessions
-            .values()
-            .map(|session| {
-                let mut session = session.clone();
-                let elapsed = now.saturating_sub(session.last_heartbeat_ms);
-                session.lease_remaining_ms = timeout.saturating_sub(elapsed);
-                session.has_unpreserved_work =
-                    session::has_unpreserved_work(&self.master, &session);
-                session
-            })
-            .collect();
+        let mut sessions: Vec<SessionRecord> = self.sessions.values().cloned().collect();
         sessions.sort_by(|a, b| a.agent.cmp(&b.agent));
+        for session in &mut sessions {
+            let elapsed = now.saturating_sub(session.last_heartbeat_ms);
+            session.lease_remaining_ms = timeout.saturating_sub(elapsed);
+            session.has_unpreserved_work = self.unpreserved(session, now);
+        }
         let mut claims = self.claims.clone();
         claims.sort_by_key(|claim| claim.claim_id);
         let mut intents = self.intents.clone();
@@ -1714,6 +1757,11 @@ impl Daemon {
         if request.token != self.token {
             return RpcResponse::err(request.id, "SP_UNAUTHORIZED", "invalid daemon token");
         }
+        // Any authenticated call from a live session proves the agent is still
+        // there, so it renews the lease. Without this an agent that spends
+        // twenty minutes reading code between two `sp run` calls loses its
+        // session mid-task and, before the revive path existed, its work.
+        self.touch_agent(request.agent.as_deref());
         if self.prune_leases() {
             self.publish();
         }
@@ -2067,7 +2115,7 @@ fn handle_connection(
         match reader.read_line(&mut line) {
             Ok(size) if size > 0 && size < 2 * 1024 * 1024 => {
                 let response = match serde_json::from_str::<RpcRequest>(&line) {
-                    Ok(request) => state.lock().unwrap().handle(&request),
+                    Ok(request) => dispatch(state, &request),
                     Err(err) => RpcResponse::err(0, "SP_PROTOCOL_MISMATCH", err.to_string()),
                 };
                 let _ = write_response(stream, &response);
@@ -2080,6 +2128,35 @@ fn handle_connection(
         }
     }
     active.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Runs one request, containing a panic to this request.
+///
+/// A panic previously unwound out of the worker's accept loop, permanently
+/// losing that worker; enough of them left the socket bound with no thread
+/// accepting, which clients observed as `SP_TRANSPORT_TIMEOUT`. A poisoned
+/// mutex did the same for every later call. Both are now survivable.
+fn dispatch(state: &Arc<Mutex<Daemon>>, request: &RpcRequest) -> RpcResponse {
+    let id = request.id;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = match state.lock() {
+            Ok(guard) => guard,
+            // A previous panic poisoned the mutex; the state behind it is still
+            // structurally valid, so serve from it rather than wedging forever.
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.handle(request)
+    })) {
+        Ok(response) => response,
+        Err(_) => {
+            eprintln!(
+                "ts={} level=error event=daemon.request.panic method={}",
+                now_ms(),
+                request.method
+            );
+            RpcResponse::err(id, "SP_INTERNAL", "daemon request panicked")
+        }
+    }
 }
 
 fn write_response(mut stream: UnixStream, response: &RpcResponse) -> std::io::Result<()> {

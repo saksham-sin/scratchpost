@@ -440,7 +440,7 @@ fn current_snapshot(master: &Path) -> Option<Value> {
         }
     }
     client::ensure_daemon(master).ok();
-    client::call(master, "status", None, json!({})).ok()
+    client::call_retrying(master, "status", None, &json!({})).ok()
 }
 
 fn status_command(master: &Path, args: &[String]) -> i32 {
@@ -536,7 +536,7 @@ fn status_command(master: &Path, args: &[String]) -> i32 {
 
 fn claims_command(master: &Path, args: &[String]) -> i32 {
     client::ensure_daemon(master).ok();
-    let value = match client::call(master, "claim.list", None, json!({})) {
+    let value = match client::call_retrying(master, "claim.list", None, &json!({})) {
         Ok(value) => value,
         Err(err) => {
             eprintln!("sp claims: {err}");
@@ -1036,10 +1036,11 @@ fn evict_command(master: &Path, args: &[String]) -> i32 {
 
 fn notices_command(master: &Path, args: &[String]) -> i32 {
     client::ensure_daemon(master).ok();
+    let agent = parse_flag(args, "--agent").or_else(|| std::env::var("SP_AGENT").ok());
     match client::call(
         master,
         "notice.list",
-        None,
+        agent.as_deref(),
         json!({"after_seq": 0, "limit": 200}),
     ) {
         Ok(value) => {

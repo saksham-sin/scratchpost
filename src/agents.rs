@@ -460,6 +460,7 @@ environment. They are reserved per agent; a literal port will collide.
 
 /// Claude Code discovers skills under `.claude/skills/<name>/SKILL.md`.
 fn render_claude_skill(config: &Config) -> String {
+    let barriers_active = !matches!(config.mode, crate::protocol::Mode::Fcfs);
     format!(
         r#"---
 name: scratchpost
@@ -496,9 +497,7 @@ migration sequence keys deterministically, and gates `git commit`.
    the base branch and active claims.
 5. **On `SP_BLOCKED`**, parse the final `SP_CONFLICT_JSON={{...}}` line and run the
    commands in `resolution.steps[].command`. Then retry the original commit.
-6. **In barrier modes**, call `sp barrier arrive --agent "$SP_AGENT"` when your
-   work is complete so peers can proceed.
-
+{barrier_step}
 ## MCP alternative
 
 If MCP is available, run `sp --mcp` and use `sp_status`, `sp_claim`,
@@ -515,13 +514,25 @@ of the CLI. Errors carry the same `SP_BLOCKED` payload with `isError: true`.
 ## Current configuration
 
 - coordination mode: `{mode}`
-- barrier scope: `{scope}`
+- barrier scope: `{scope}`{barrier_note}
 "#,
         marker = GENERATED_MARKER,
         mode = config.mode,
         scope = match config.barrier_scope {
             crate::protocol::BarrierScope::Workspace => "workspace",
             crate::protocol::BarrierScope::Component => "component",
+        },
+        // Only emit the barrier step when barriers actually exist, so `fcfs`
+        // workspaces do not instruct agents to call a no-op.
+        barrier_step = if barriers_active {
+            "6. **Barriers are active.** Call `sp barrier arrive --agent \"$SP_AGENT\"` when\n   your work is complete so peers can proceed."
+        } else {
+            "6. **No barrier step.** This workspace runs in first-come-first-served\n   mode; there is nothing to arrive at. Finish with a normal commit."
+        },
+        barrier_note = if barriers_active {
+            ""
+        } else {
+            "\n- barriers: not used in this mode (no `sp barrier arrive` step)"
         },
     )
 }
@@ -614,6 +625,23 @@ mod tests {
 
     fn config() -> Config {
         Config::default()
+    }
+
+    #[test]
+    fn fcfs_scaffolds_do_not_instruct_a_barrier_arrival() {
+        // In `fcfs` there is no barrier to arrive at, so telling agents to call
+        // `sp barrier arrive` produced a no-op round trip every task.
+        let mut config = config();
+        config.mode = crate::protocol::Mode::Fcfs;
+        let skill = render_claude_skill(&config);
+        assert!(skill.contains("No barrier step"));
+        assert!(!skill.contains("Call `sp barrier arrive"));
+        assert!(skill.contains("not used in this mode"));
+
+        config.mode = crate::protocol::Mode::BarrierStacked;
+        let skill = render_claude_skill(&config);
+        assert!(skill.contains("Barriers are active"));
+        assert!(skill.contains("Call `sp barrier arrive"));
     }
 
     #[test]

@@ -6,6 +6,32 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Leases renew on activity.** The lease was only extended by the heartbeat
+  thread inside a running `sp run` child. An agent that read code for twenty
+  minutes between two `sp run` calls lost its session mid-task. Any
+  authenticated call from an active session now renews its lease, so liveness
+  tracks real activity rather than process lifetime.
+- **A hand-edited `config.json` is no longer overridden by the WAL.** Replay
+  adopted the last `sp config` of a previous run over the file on disk, so
+  changing `lease_timeout_ms` or `mode` by editing the file had no effect.
+- **A panicking request no longer degrades the daemon.** A panic unwound out of
+  a worker's accept loop, permanently losing a worker, and poisoned the shared
+  mutex for every later call; clients saw the bound-but-unserved socket as
+  `SP_TRANSPORT_TIMEOUT`. Requests are now contained per call and a poisoned
+  mutex is recovered rather than wedging.
+- **`snapshot()` no longer shells out to git on every RPC.** The
+  `has_unpreserved_work` probe spawns two `git` processes per session, and the
+  snapshot is rebuilt on nearly every call. The probe is now memoised for two
+  seconds, cutting `status` from ~171 ms to ~0.2 ms with eight live sessions.
+- **Transient transport failures are retried.** Reads retry with backoff and
+  restart a cold daemon instead of failing hard; mutating calls deliberately do
+  not, to avoid double-applying a claim or commit.
+- **`fcfs` scaffolds no longer instruct a barrier arrival.** Agents were told to
+  call `sp barrier arrive` in a mode with no barriers, costing a no-op round
+  trip.
+
 ## [0.2.0] — 2026-11-18
 
 Reliability release driven by two production agents that ran ScratchPost
