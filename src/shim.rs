@@ -357,6 +357,18 @@ pub fn run_hook(name: &str, _args: &[String]) -> i32 {
     if std::env::var("SP_MANAGED_GATE").ok().as_deref() != Some("1") {
         eprintln!("SP_BLOCKED v1 code=SP_GIT_INVOCATION_REJECTED conflict_id=0000000000000000");
         eprintln!("commits must originate from the managed ScratchPost git shim; direct git invocations are rejected inside a session");
+        // By far the most common cause is a login shell: re-sourcing the profile
+        // reorders PATH so a system git wins over the shim, which then never sets
+        // SP_MANAGED_GATE. Naming it saves the operator a long diagnosis.
+        eprintln!(
+            "the managed git shim was bypassed: another `git` resolved before it on PATH, \
+             usually because a login shell (`bash -lc`) re-sourced your profile"
+        );
+        eprintln!("fix: run through `sp run --agent <name> -- <command>`, or use a non-login shell (`bash -c`)");
+        eprintln!(
+            "     so that {} precedes any system git",
+            workspace::bin_dir(&master).to_string_lossy()
+        );
         eprintln!("Exit status: 1");
         return 1;
     }
