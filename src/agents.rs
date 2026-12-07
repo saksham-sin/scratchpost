@@ -60,7 +60,10 @@ Every child repository there is a `git worktree` sharing one object database.
 Never `cd` into the canonical master folder and never edit files there. If a
 command reports `SP_PATH_OUTSIDE_SESSION`, you left the session workspace.
 
-Your session exports these variables; use them instead of hardcoding ports:
+Your session exports these variables; use them instead of hardcoding ports.
+They are set for every child of `sp run` / `sp shell`. A child process cannot
+change your parent shell, so if you need them in an interactive shell, evaluate
+`sp env --agent "$SP_AGENT"`:
 
 | Variable | Meaning |
 |---|---|

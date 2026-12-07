@@ -385,6 +385,7 @@ sp ui                                    # Mission Control on 127.0.0.1:19200
 # sessions
 sp shell --agent <name>                  # isolated worktree + port band + caches
 sp run --agent <name> -- <command...>    # one command in a session
+sp env --agent <name>                    # print the session env as a source-able snippet
 sp evict --agent <name>                  # revoke an abandoned lease
 
 # coordination

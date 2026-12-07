@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`sp env --agent <name>`** prints the session environment as a
+  `source`-able snippet (`--json` for machine use). A child process cannot
+  change its parent shell, so `sp run` and `sp shell` could never export
+  `SP_PORT_BASE` and friends to the interactive shell that started them;
+  `eval "$(sp env --agent <name>)"` closes that gap.
+
 ### Fixed
 
 - **Leases renew on activity.** The lease was only extended by the heartbeat

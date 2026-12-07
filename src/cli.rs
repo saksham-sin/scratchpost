@@ -119,6 +119,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         },
         "shell" => shell_command(&master, args),
+        "env" => env_command(&master, args),
         "run" => run_command(&master, args),
         "git" => shim::run_git_shim(&args[1..]),
         "hook" => {
@@ -385,6 +386,40 @@ fn shell_command(master: &Path, args: &[String]) -> i32 {
             eprintln!("sp shell: cannot start {shell}: {err}");
             2
         })
+}
+
+/// Prints the session environment as a `source`-able snippet.
+///
+/// A child process cannot mutate its parent shell, so `sp run` and `sp shell`
+/// export the managed variables only for their own children. Callers that want
+/// them in an interactive shell can `eval "$(sp env --agent <name>)"`.
+fn env_command(master: &Path, args: &[String]) -> i32 {
+    let Some(agent) = parse_flag(args, "--agent").or_else(|| std::env::var("AGENT_ID").ok()) else {
+        eprintln!("usage: sp env --agent <name>   (or set AGENT_ID)");
+        return 2;
+    };
+    let session = match ensure_session(master, &agent) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("sp env: {err}");
+            return 2;
+        }
+    };
+    if args.iter().any(|arg| arg == "--json") {
+        let vars: serde_json::Map<String, Value> = session::resource_env(&session, master)
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect();
+        println!("{}", Value::Object(vars));
+        return 0;
+    }
+    for (key, value) in session::resource_env(&session, master) {
+        // Single-quote so the snippet survives paths with spaces; escape any
+        // embedded quote the way POSIX shells expect.
+        let escaped = value.replace('\'', "'\\''");
+        println!("export {key}='{escaped}'");
+    }
+    0
 }
 
 fn run_command(master: &Path, args: &[String]) -> i32 {
