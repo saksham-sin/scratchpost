@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-07
+
+Field-driven release. Telemetry from eleven production chats showed 134 lease
+expiries against 13 commits: agents were losing work to the tool built to
+protect it. Leases now follow activity, and the daemon no longer stalls under
+concurrent load.
+
 ### Added
 
 - **`sp env --agent <name>`** prints the session environment as a
@@ -177,6 +184,7 @@ for parallel coding agents.
   `git` shim all use Unix-only APIs. macOS and Linux only. See
   [README.md § Platform support](README.md#platform-support).
 
-[Unreleased]: https://github.com/saksham-sin/scratchpost/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/saksham-sin/scratchpost/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/saksham-sin/scratchpost/releases/tag/v0.3.0
 [0.2.0]: https://github.com/saksham-sin/scratchpost/releases/tag/v0.2.0
 [0.1.0]: https://github.com/saksham-sin/scratchpost/releases/tag/v0.1.0
