@@ -14,6 +14,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SP_PORT_BASE` and friends to the interactive shell that started them;
   `eval "$(sp env --agent <name>)"` closes that gap.
 
+- **`RUNNING_REPORT.md` reports per-agent lease health.** A table of leases
+  expired, revives, commits, and blocks makes the "fighting its own session"
+  pattern visible at a glance; a row of zeroes is omitted.
+
 ### Fixed
 
 - **Leases renew on activity.** The lease was only extended by the heartbeat

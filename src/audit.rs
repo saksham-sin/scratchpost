@@ -142,6 +142,8 @@ pub fn render(master: &Path, snapshot: &LedgerSnapshot) -> String {
     ));
     out.push_str(&format!("| audit entries | {} |\n\n", entries.len()));
 
+    out.push_str(&agent_health_section(&entries));
+
     if !snapshot.sessions.is_empty() {
         out.push_str("## Agent Lanes\n\n");
         out.push_str("| Agent | Status | Slot | Port base | Branch |\n|---|---|---:|---:|---|\n");
@@ -208,6 +210,62 @@ pub fn render(master: &Path, snapshot: &LedgerSnapshot) -> String {
     out
 }
 
+/// Per-agent lease-expiry vs commit counts.
+///
+/// This is the signal that would have exposed the lease problem early: an agent
+/// that keeps losing its lease and never commits is stuck in a loop, not making
+/// progress. Deriving it from the audit log keeps the report a pure function of
+/// data already on disk.
+fn agent_health_section(entries: &[Notice]) -> String {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Tally {
+        expired: usize,
+        revived: usize,
+        commits: usize,
+        blocked: usize,
+    }
+    let mut tallies: BTreeMap<&str, Tally> = BTreeMap::new();
+    for notice in entries {
+        let agent = notice.agent.as_deref().unwrap_or("system");
+        let tally = tallies.entry(agent).or_default();
+        match notice.kind.as_str() {
+            "lease-expired" => tally.expired += 1,
+            "session-revived" => tally.revived += 1,
+            "commit-permit" => tally.commits += 1,
+            kind if kind.starts_with("block") || notice.severity == Severity::Blocking => {
+                tally.blocked += 1
+            }
+            _ => {}
+        }
+    }
+    if tallies
+        .values()
+        .all(|tally| tally.expired == 0 && tally.commits == 0)
+    {
+        return String::new();
+    }
+    let mut out = String::from(
+        "## Agent Health\n\n\
+         Leases expiring faster than commits land is the signature of an agent\n\
+         fighting its own session rather than doing work.\n\n\
+         | Agent | Leases expired | Revived | Commits | Blocked |\n\
+         |---|---:|---:|---:|---:|\n",
+    );
+    for (agent, tally) in &tallies {
+        // A row of zeroes is noise, not signal.
+        if tally.expired == 0 && tally.revived == 0 && tally.commits == 0 && tally.blocked == 0 {
+            continue;
+        }
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} |\n",
+            agent, tally.expired, tally.revived, tally.commits, tally.blocked
+        ));
+    }
+    out.push('\n');
+    out
+}
+
 /// Regenerates `RUNNING_REPORT.md` atomically. Called from the daemon's publish
 /// path, so it runs at most once per state change.
 pub fn write_report(master: &Path, snapshot: &LedgerSnapshot) -> std::io::Result<()> {
@@ -252,6 +310,35 @@ mod tests {
             components: Vec::new(),
             path_claims: Vec::new(),
         }
+    }
+
+    #[test]
+    fn agent_health_counts_leases_against_commits() {
+        let entries = vec![
+            notice(1, Severity::Warning, "lease-expired", Some("stuck"), ""),
+            notice(2, Severity::Warning, "lease-expired", Some("stuck"), ""),
+            notice(3, Severity::Info, "session-revived", Some("stuck"), ""),
+            notice(4, Severity::Info, "commit-permit", Some("productive"), ""),
+            notice(
+                5,
+                Severity::Warning,
+                "lease-expired",
+                Some("productive"),
+                "",
+            ),
+        ];
+        let section = agent_health_section(&entries);
+        assert!(section.contains("| `stuck` | 2 | 1 | 0 | 0 |"), "{section}");
+        assert!(
+            section.contains("| `productive` | 1 | 0 | 1 | 0 |"),
+            "{section}"
+        );
+    }
+
+    #[test]
+    fn agent_health_is_omitted_without_leases_or_commits() {
+        let entries = vec![notice(1, Severity::Info, "daemon-started", None, "")];
+        assert!(agent_health_section(&entries).is_empty());
     }
 
     #[test]
