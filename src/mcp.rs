@@ -104,7 +104,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sp_claim",
-            "description": "Reserve a repository path before staging, so peers see contention while work is in progress. Mandatory claims are enforced by the commit gate; advisory claims only feed the conflict graph.",
+            "description": "Reserve a repository path before staging, so peers see contention while work is in progress. A mandatory claim blocks another agent's commit when it touches that path or anything beneath it (the gate returns SP_INTENT_CONFLICT with evidence.kind=path_claim); advisory claims only feed the conflict graph. Release the claim when you are done so peers are not blocked.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

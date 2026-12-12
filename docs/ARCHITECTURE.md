@@ -124,6 +124,44 @@ The permit is bound to the exact tree that was validated. If the index changes
 between validation and execution, the permit no longer matches and the commit is
 rejected — this is the TOCTOU defence.
 
+### Invocation surface
+
+The gate only holds if every path into `git` reaches it. The shim therefore:
+
+- **Resolves the subcommand, not `argv[1]`.** Global options (`-c`, `-C`,
+  `--git-dir`, `--no-pager`, `--attr-source`, `--exec-path`, …) precede the
+  subcommand and their values are consumed, so `git --attr-source HEAD commit`
+  is recognised as a commit. Treating `argv[1]` as the subcommand silently
+  downgraded those invocations to unmanaged `git`.
+- **Refuses config that relocates the gate.** `-c core.hooksPath=…`,
+  `-c alias.ci=commit`, `-c include.path=…`, `--config-env=core.hooksPath=…`,
+  and `safe.*` are rejected; identity config (`user.name`, `commit.gpgsign`, …)
+  stays allowed. The same keys are refused on `git config` writes.
+- **Pins the hook path in the real-Git environment.** `core.hooksPath` is set
+  through `GIT_CONFIG_COUNT/KEY_0/VALUE_0`, and `GIT_CONFIG_PARAMETERS`,
+  `GIT_CONFIG`, `GIT_CONFIG_GLOBAL`, and `GIT_CONFIG_SYSTEM` are removed, because
+  any of them outranks the pin and an `include.path` inside them can redirect
+  the hook. The hook is what catches an agent that reaches the real binary.
+- **Gates against the repository the invocation names.** `-C <dir>` and
+  `--git-dir=<dir>` resolve the target repo and the commit is validated against
+  it, provided it stays inside the session workspace.
+
+### The push guard
+
+The push guard resolves the **destination** of each refspec instead of the
+current branch. `git push origin main` and `git push origin HEAD:main` both land
+on the canonical branch; a `+` force marker is stripped before comparing, and
+`--all`/`--mirror`/`--branches` are treated as writing every branch. Pushes to
+the agent's own session branch remain allowed.
+
+### Path claims at the gate
+
+`Mandatory` path claims are enforced by the gate. `conflicting_path_claim`
+finds another agent's live claim whose path equals, or is a path prefix of, a
+changed path, and both `commit.prepare` (the shim) and `commit.validate` (the
+hook) block with `SP_INTENT_CONFLICT` and `evidence.kind = "path_claim"`.
+Advisory claims are informational and never block.
+
 ## Ledger
 
 State is written only by `scratchpostd`:

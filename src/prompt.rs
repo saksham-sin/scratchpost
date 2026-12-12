@@ -172,6 +172,77 @@ pub fn sequence_conflict(
     }
 }
 
+pub fn path_claim_conflict(
+    subject: &ConflictSubject<'_>,
+    claim: &crate::protocol::PathClaim,
+    changed_paths: &[String],
+) -> ConflictReport {
+    let paths = if changed_paths.is_empty() {
+        vec![claim.path.clone()]
+    } else {
+        changed_paths.to_vec()
+    };
+    let release = format!(
+        "sp claim --release --agent {} --repo {} --path {}",
+        subject.agent, claim.repo, claim.path
+    );
+    ConflictReport {
+        schema: crate::protocol::SCHEMA_VERSION.to_string(),
+        code: crate::protocol::ConflictCode::FileOverlap
+            .as_str()
+            .to_string(),
+        conflict_id: subject.conflict_id.clone(),
+        operation: "git.commit".to_string(),
+        agent: subject.agent.to_string(),
+        repo: subject.repo.to_string(),
+        branch: subject.branch.to_string(),
+        base_oid: subject.base_oid.to_string(),
+        head_oid: subject.head_oid.to_string(),
+        paths: paths.clone(),
+        evidence: ConflictEvidence {
+            kind: "path_claim".to_string(),
+            rule: None,
+            namespace: Some(format!("{}:{}", claim.repo, claim.path)),
+            path: Some(claim.path.clone()),
+            line: None,
+            requested: None,
+            holder: Some(format!("{} (path claim {})", claim.agent, claim.claim_id)),
+            holder_intent: Some(claim.claim_id),
+            lowest_free: None,
+            base_oid: Some(subject.base_oid.to_string()),
+            target_oid: None,
+            conflicting_paths: paths.clone(),
+            detail: Some(format!(
+                "path {} is claimed (mandatory) by {}",
+                claim.path, claim.agent
+            )),
+        },
+        resolution: ResolutionPlan {
+            summary: "Another agent holds a mandatory claim on a path this commit touches. \
+                      Release, reassign, or wait for the claim to expire, then retry."
+                .to_string(),
+            steps: vec![
+                ResolutionStep {
+                    ordinal: 1,
+                    action: format!(
+                        "Ask {} to release the claim, or release it yourself if it is yours.",
+                        claim.agent
+                    ),
+                    command: Some(release),
+                },
+                ResolutionStep {
+                    ordinal: 2,
+                    action: "Retry the original commit once the claim is gone.".to_string(),
+                    command: Some("git commit -m \"<your original message>\"".to_string()),
+                },
+            ],
+            safe_retry_command: None,
+            forbidden_actions: default_forbidden_actions(),
+        },
+        retry: default_retry_contract(),
+    }
+}
+
 pub fn barrier_wait(
     conflict_id: String,
     agent: &str,
