@@ -458,14 +458,94 @@ pub fn has_remote(repo: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The git subcommand, skipping any global options that precede it.
+///
+/// `git commit` is the common form, but `git -c k=v commit` and
+/// `git --no-pager commit` are equally valid and must be gated the same way.
+/// Treating the first argument as the subcommand let those invocations fall
+/// through to the ungated real `git` — a silent bypass of the commit gate.
+pub fn subcommand(args: &[String]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if !arg.starts_with('-') || arg == "-" {
+            return Some(arg);
+        }
+        // Options that take a separate value must consume the next argument,
+        // otherwise the value would be mistaken for the subcommand. A missed
+        // option here is a gate bypass: `git --attr-source HEAD commit`
+        // previously reported `HEAD` as the subcommand.
+        let takes_value = matches!(
+            arg.as_str(),
+            "-c" | "-C"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--config-env"
+                | "--attr-source"
+                | "--exec-path"
+                | "--super-prefix"
+        );
+        index += if takes_value { 2 } else { 1 };
+    }
+    None
+}
+
 pub fn is_commit(args: &[String]) -> bool {
-    args.first().map(|s| s == "commit").unwrap_or(false)
+    subcommand(args) == Some("commit")
 }
 
 pub fn is_push(args: &[String]) -> bool {
-    args.first().map(|s| s == "push").unwrap_or(false)
+    subcommand(args) == Some("push")
 }
 
 pub fn _unused_osstr(value: &OsStr) -> String {
     value.to_string_lossy().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn subcommand_skips_global_options() {
+        assert_eq!(subcommand(&args(&["commit", "-m", "x"])), Some("commit"));
+        assert_eq!(
+            subcommand(&args(&["-c", "user.name=a", "commit"])),
+            Some("commit")
+        );
+        assert_eq!(
+            subcommand(&args(&[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=b",
+                "commit"
+            ])),
+            Some("commit")
+        );
+        assert_eq!(subcommand(&args(&["--no-pager", "commit"])), Some("commit"));
+        assert_eq!(
+            subcommand(&args(&["-C", "sub/repo", "commit"])),
+            Some("commit")
+        );
+        assert_eq!(
+            subcommand(&args(&["--git-dir=.git", "commit"])),
+            Some("commit")
+        );
+        assert_eq!(subcommand(&args(&["push", "origin", "main"])), Some("push"));
+    }
+
+    #[test]
+    fn commit_and_push_detected_after_global_options() {
+        assert!(is_commit(&args(&["-c", "core.hooksPath=/tmp", "commit"])));
+        assert!(is_commit(&args(&["--no-pager", "commit", "-m", "x"])));
+        assert!(is_push(&args(&["-c", "x=y", "push", "origin", "main"])));
+        assert!(!is_commit(&args(&["status"])));
+        assert!(!is_push(&args(&["status"])));
+    }
 }

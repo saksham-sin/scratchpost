@@ -193,7 +193,7 @@ out. They return the same contracts as the CLI.
 | Tool | Purpose |
 |---|---|
 | `sp_status` | workspace health, active agents, open barriers, claims |
-| `sp_claim` | reserve a path (advisory or mandatory) before staging |
+| `sp_claim` | reserve a path (advisory or mandatory) before staging; a mandatory claim blocks peers' commits that touch it |
 | `sp_sequence_next` | lowest free sequence key in a namespace |
 | `sp_resequence` | rewrite a duplicate key and stage the file |
 | `sp_sync` | rebase the session onto the base branch |

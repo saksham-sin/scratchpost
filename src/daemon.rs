@@ -1028,6 +1028,63 @@ impl Daemon {
             .map_err(|err| ("SP_INTERNAL".to_string(), err.to_string()))
     }
 
+    /// A mandatory path claim held by another agent that covers any of `paths`.
+    ///
+    /// The commit gate is the only place a `Mandatory` claim can be enforced;
+    /// advisory claims are deliberately informational.
+    fn conflicting_path_claim(
+        &self,
+        agent: &str,
+        repo: &str,
+        paths: &[String],
+    ) -> Option<crate::protocol::PathClaim> {
+        let now = now_ms();
+        self.path_claims
+            .iter()
+            .filter(|claim| {
+                claim.agent != agent
+                    && claim.repo == repo
+                    && claim.strength == ClaimStrength::Mandatory
+                    && claim.expires_ms > now
+            })
+            .find(|claim| {
+                paths.iter().any(|path| {
+                    path == &claim.path || path.starts_with(&format!("{}/", claim.path))
+                })
+            })
+            .cloned()
+    }
+
+    fn mandatory_claim_decision(
+        &mut self,
+        agent: &str,
+        repo: &str,
+        branch: &str,
+        base_oid: &str,
+        head_oid: &str,
+        paths: &[String],
+    ) -> Option<CommitDecision> {
+        let claim = self.conflicting_path_claim(agent, repo, paths)?;
+        let conflict_id = self.new_conflict_id();
+        let conflict = prompt::path_claim_conflict(
+            &prompt::ConflictSubject {
+                conflict_id,
+                agent,
+                repo,
+                branch,
+                base_oid,
+                head_oid,
+            },
+            &claim,
+            paths,
+        );
+        Some(CommitDecision {
+            allowed: false,
+            permit: None,
+            conflict: Some(conflict),
+        })
+    }
+
     fn prepare_commit(&mut self, agent: &str, params: &Value) -> Result<Value, (String, String)> {
         let repo = params
             .get("repo")
@@ -1140,6 +1197,20 @@ impl Daemon {
                 permit: None,
                 conflict: Some(conflict),
             };
+            return serde_json::to_value(decision)
+                .map_err(|err| ("SP_INTERNAL".to_string(), err.to_string()));
+        }
+        if let Some(decision) =
+            self.mandatory_claim_decision(agent, repo, branch, &base_oid, &head, &changed)
+        {
+            self.add_notice(
+                Severity::Blocking,
+                "commit-blocked",
+                Some(agent.to_string()),
+                format!("a mandatory path claim blocks this commit in {repo}"),
+                true,
+            );
+            self.publish();
             return serde_json::to_value(decision)
                 .map_err(|err| ("SP_INTERNAL".to_string(), err.to_string()));
         }
@@ -1302,6 +1373,12 @@ impl Daemon {
                 conflict: Some(conflict),
             })
             .map_err(|err| ("SP_INTERNAL".to_string(), err.to_string()));
+        }
+        if let Some(decision) =
+            self.mandatory_claim_decision(agent, repo, branch, &base_oid, &head, &changed)
+        {
+            return serde_json::to_value(decision)
+                .map_err(|err| ("SP_INTERNAL".to_string(), err.to_string()));
         }
         serde_json::to_value(json!({
             "allowed": true,

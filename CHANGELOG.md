@@ -6,6 +6,48 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`git commit` behind a global option is gated again.** The shim compared
+  `argv[1]` against `commit`/`push`, so `git -c user.email=… commit`,
+  `git --no-pager commit`, and `git --attr-source HEAD commit` fell through to
+  the ungated real `git`; the pre-commit hook then blamed a login shell for a
+  bypass the shim had caused. Subcommand detection now skips global options and
+  consumes their values.
+
+- **`-c core.hooksPath=…` no longer bypasses the gate.** The shim issued a
+  permit and then ran real `git` with the caller's hook path, so no hook ever
+  verified the permit. Command-line config that relocates or replaces the gate
+  (`core.hooksPath`, `core.fsmonitor`, `core.worktree`, `core.editor`,
+  `alias.*`, `include.*`, `includeIf.*`, `safe.*`, `url.*`, and
+  `--config-env`) is now rejected, `git config` writes to those keys are
+  refused, and the real-Git environment strips
+  `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG`/`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`
+  while pinning `core.hooksPath` to the managed hooks.
+
+- **The push guard reads the refspec destination.** It compared only the
+  current branch name, so `git push -f origin HEAD:main` force-pushed the
+  canonical branch. It now resolves each refspec destination (including the
+  `+main` force form) and refuses `--all`/`--mirror`/`--branches`.
+
+- **Mandatory path claims are enforced by the commit gate.** `sp claim` with
+  `--strength mandatory` and the MCP `sp_claim` tool documented that the gate
+  enforces mandatory claims, but no commit path consulted `path_claims`, so the
+  promise was empty. Both `commit.prepare` and `commit.validate` now block with
+  `SP_INTENT_CONFLICT` (`evidence.kind = "path_claim"`) when a commit touches a
+  path another agent has claimed as mandatory. Advisory claims remain
+  informational.
+
+- **`git -C <dir> commit` is gated against that repository** instead of being
+  refused outright; the resolved repository must stay inside the session
+  workspace.
+
+### Added
+
+- **`scripts/gate-audit.sh`** runs 27 adversarial commit-gate and push-guard
+  checks (global options, config redirection, duplicate sequence ids, refspec
+  pushes, path claims) against a throwaway workspace.
+
 ## [0.3.0] — 2026-12-07
 
 Field-driven release. Telemetry from eleven production chats showed 134 lease

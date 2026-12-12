@@ -9,12 +9,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn real_git_command() -> Command {
+/// Build a real-git invocation. When `master` is known, the managed hooks are
+/// pinned as `core.hooksPath` so an agent cannot redirect the second half of
+/// the gate; `None` is used for invocations that cannot commit (e.g. `git
+/// status`) and therefore cannot bypass it.
+fn real_git_command(master: Option<&Path>) -> Command {
     let mut cmd = Command::new(git_engine::real_git());
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_PAGER", "cat")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", "C");
+    if let Some(master) = master {
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", workspace::hooks_dir(master));
+    }
+    // A caller-supplied `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG`, or
+    // `GIT_CONFIG_GLOBAL` outranks the count/key/value pin above, and an
+    // `include.path` in any of them can point hooks elsewhere. Drop them so the
+    // managed hook cannot be redirected through the environment.
+    cmd.env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_SYSTEM")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
@@ -22,7 +39,8 @@ fn real_git_command() -> Command {
 }
 
 fn exec_real_git(args: &[String]) -> i32 {
-    let mut cmd = real_git_command();
+    let master = std::env::var("SP_MASTER_ROOT").ok().map(PathBuf::from);
+    let mut cmd = real_git_command(master.as_deref());
     cmd.args(args);
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(2),
@@ -58,6 +76,214 @@ fn repo_relative(repo_root: &Path, session_root: &Path) -> Option<String> {
     } else {
         Some(relative.to_string_lossy().replace('\\', "/"))
     }
+}
+
+/// Resolve the repository a `git commit` targets, honouring `-C <dir>` and
+/// `--git-dir=<dir>` global options. Everything else resolves from the cwd.
+fn commit_repo_root(args: &[String], cwd: &Path) -> Result<PathBuf, String> {
+    let mut dir = cwd.to_path_buf();
+    let mut git_dir: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-C" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "`git -C` requires a directory argument".to_string())?;
+            dir = if Path::new(value).is_absolute() {
+                PathBuf::from(value)
+            } else {
+                dir.join(value)
+            };
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--git-dir=") {
+            git_dir = Some(PathBuf::from(value));
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("-C") {
+            if value.is_empty() {
+                return Err("`git -C` requires a directory argument".to_string());
+            }
+            dir = if Path::new(value).is_absolute() {
+                PathBuf::from(value)
+            } else {
+                dir.join(value)
+            };
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if let Some(git_dir) = git_dir {
+        // `--git-dir` names the .git directory itself; the worktree root is its
+        // parent, which is what every downstream `git -C`/rev-parse expects.
+        let root = git_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.clone());
+        return Ok(workspace::canonical(&root));
+    }
+    Ok(git_engine::discover_root(&dir)
+        .map(|root| workspace::canonical(&root))
+        .unwrap_or_else(|| workspace::canonical(&dir)))
+}
+
+/// Reject writes to the repository config that would disable the gate.
+///
+/// The hook is the last line of defence when a command reaches the real git
+/// binary without going through this shim. Redirecting `core.hooksPath` in
+/// `.git/config` makes git look for hooks that are not there, so the guard has
+/// to cover the write, not just the invocation.
+fn forbidden_config_write(args: &[String]) -> Option<String> {
+    if crate::git_engine::subcommand(args) != Some("config") {
+        return None;
+    }
+    let mut read = false;
+    let mut keys = Vec::new();
+    for arg in args.iter().skip(1) {
+        if arg.starts_with('-') {
+            if matches!(
+                arg.as_str(),
+                "--get"
+                    | "--get-all"
+                    | "--get-regexp"
+                    | "--list"
+                    | "-l"
+                    | "--get-urlmatch"
+                    | "--get-color"
+                    | "--get-colorbool"
+            ) {
+                read = true;
+            }
+            continue;
+        }
+        keys.push(arg);
+    }
+    if read || keys.is_empty() {
+        return None;
+    }
+    // `git config <key> [<value>]`; a lone key is a read.
+    if keys.len() < 2 {
+        return None;
+    }
+    let key = keys[0].to_ascii_lowercase();
+    if forbidden_config_key(&key) {
+        return Some(format!(
+            "changing `{key}` in this session would disable the ScratchPost commit gate; ask the operator to change it outside the session."
+        ));
+    }
+    None
+}
+
+/// Reject command-line config that could disable or redirect the gate.
+///
+/// The gate has two halves: this shim asking the daemon, and the managed hook
+/// re-verifying the permit inside real git. Anything that relocates the hook
+/// path, replaces a command with an alias, or pulls in another config file lets
+/// the second half be skipped, so the invocation is refused rather than
+/// silently downgraded. Identity config (`user.name`, `user.email`,
+/// `commit.gpgsign`, …) stays allowed: a normal commit needs it.
+fn forbidden_config(args: &[String]) -> Option<String> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let pair = if arg == "-c" {
+            let Some(value) = args.get(index + 1) else {
+                return Some("`git -c` requires a key=value argument".to_string());
+            };
+            index += 2;
+            Some(value.clone())
+        } else if let Some(value) = arg.strip_prefix("-c") {
+            index += 1;
+            Some(value.to_string())
+        } else if arg == "--config-env" {
+            let Some(value) = args.get(index + 1) else {
+                return Some("`git --config-env` requires a name=envvar argument".to_string());
+            };
+            index += 2;
+            Some(value.clone())
+        } else if let Some(value) = arg.strip_prefix("--config-env=") {
+            index += 1;
+            Some(value.to_string())
+        } else {
+            index += 1;
+            None
+        };
+        let Some(pair) = pair else { continue };
+        let key = pair.split('=').next().unwrap_or(&pair).to_ascii_lowercase();
+        if forbidden_config_key(&key) {
+            return Some(format!(
+                "`git {key}` would bypass the managed ScratchPost commit gate; run the command without it."
+            ));
+        }
+    }
+    None
+}
+
+fn forbidden_config_key(key: &str) -> bool {
+    [
+        "core.hookspath",
+        "core.fsmonitor",
+        "core.worktree",
+        "core.editor",
+        "alias.",
+        "include.",
+        "includeif.",
+        "safe.",
+        "url.",
+        "sequence.editor",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+}
+
+fn is_canonical_branch(name: &str) -> bool {
+    matches!(
+        name,
+        "main" | "master" | "refs/heads/main" | "refs/heads/master"
+    )
+}
+
+/// The canonical branch a push would write to, if any.
+///
+/// `git push origin main` and `git push origin HEAD:main` both land on `main`;
+/// checking only the current branch missed the refspec form entirely, so an
+/// agent on a session branch could force-overwrite the canonical branch. The
+/// `+main` force form and the whole-remote forms (`--all`, `--mirror`) are
+/// covered too: a force-push marker must not hide the destination.
+fn protected_push_target(args: &[String], current_branch: &str) -> Option<String> {
+    let mut mirror = false;
+    let mut tokens: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--all" | "--mirror" | "--branches" => mirror = true,
+            value if value.starts_with('-') => {}
+            value => tokens.push(value),
+        }
+    }
+    if mirror {
+        return Some("<all branches>".to_string());
+    }
+    // tokens[0] == "push"; tokens[1] may be the remote, the rest are refspecs.
+    let refspecs = tokens.get(2..).unwrap_or(&[]);
+    if refspecs.is_empty() {
+        return is_canonical_branch(current_branch).then(|| current_branch.to_string());
+    }
+    for refspec in refspecs {
+        let refspec = refspec.trim_start_matches('+');
+        let destination = refspec.split(':').next_back().unwrap_or(refspec);
+        // A bare `HEAD` (or an empty destination, i.e. `main:`) means "write to
+        // the branch of the same name", which is the current branch.
+        if destination == "HEAD" || destination.is_empty() {
+            if is_canonical_branch(current_branch) {
+                return Some(current_branch.to_string());
+            }
+            continue;
+        }
+        if is_canonical_branch(destination) {
+            return Some(destination.to_string());
+        }
+    }
+    None
 }
 
 fn capture_git(repo: &Path, args: &[&str], env: &[(String, String)]) -> Result<String, String> {
@@ -190,7 +416,7 @@ fn commit_allowed(
         .permit
         .ok_or_else(|| "daemon allowed commit without issuing a permit".to_string())?;
 
-    let mut cmd = real_git_command();
+    let mut cmd = real_git_command(Some(ctx.master));
     cmd.current_dir(ctx.repo_root)
         .args(args)
         .env("GIT_INDEX_FILE", index_file.to_string_lossy().to_string())
@@ -247,6 +473,9 @@ pub fn run_git_shim(args: &[String]) -> i32 {
         );
     }
     client::emit_notices(&master, Some(&agent));
+    if let Some(reason) = forbidden_config_write(args) {
+        return print_plain_block("SP_GIT_INVOCATION_REJECTED", &reason);
+    }
     if git_engine::is_commit(args) {
         if args.iter().any(|arg| arg == "--no-verify") {
             return print_plain_block(
@@ -254,18 +483,34 @@ pub fn run_git_shim(args: &[String]) -> i32 {
                 "`git commit --no-verify` is not permitted in a ScratchPost session.",
             );
         }
-        if args
-            .iter()
-            .any(|arg| arg == "-a" || arg == "--all" || arg == "--git-dir" || arg == "-C")
-        {
+        if args.iter().any(|arg| arg == "-a" || arg == "--all") {
             return print_plain_block(
                 "SP_GIT_INVOCATION_REJECTED",
                 "commit arguments that bypass the immutable index snapshot are not permitted; stage files explicitly.",
             );
         }
-        let repo_root = git_engine::discover_root(&cwd)
-            .map(|root| workspace::canonical(&root))
-            .unwrap_or_else(|| cwd.clone());
+        // `-c core.hooksPath=...` (or any `-c` at all on commit) lets the caller
+        // point git away from the managed hooks, which is how the commit gate
+        // gets silently skipped: the shim issues a permit, then real git runs
+        // with the caller's hook path and no hook verifies the permit.
+        if let Some(reason) = forbidden_config(args) {
+            return print_plain_block("SP_GIT_INVOCATION_REJECTED", &reason);
+        }
+        // `-C <dir>` and `--git-dir=<dir>` relocate the repository. Gate the
+        // commit against the repository they point at rather than refusing
+        // outright, so `git -C sub/repo commit` stays usable.
+        let repo_root = match commit_repo_root(args, &cwd) {
+            Ok(root) => root,
+            Err(err) => {
+                return print_plain_block("SP_GIT_INVOCATION_REJECTED", &err);
+            }
+        };
+        if !repo_root.starts_with(&session_root) {
+            return print_plain_block(
+                "SP_PATH_OUTSIDE_SESSION",
+                "the Git repository is outside the session workspace",
+            );
+        }
         let head_oid = git_engine::head_oid_fast(&repo_root).unwrap_or_default();
         let branch = git_engine::current_branch(&repo_root).unwrap_or_else(|_| "HEAD".to_string());
         let repo_relative = match repo_relative(&repo_root, &session_root) {
@@ -305,10 +550,12 @@ pub fn run_git_shim(args: &[String]) -> i32 {
     } else if git_engine::is_push(args) {
         let branch =
             capture_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"], &[]).unwrap_or_default();
-        if branch == "main" || branch == "master" {
+        if let Some(target) = protected_push_target(args, &branch) {
             return print_plain_block(
                 "SP_GIT_INVOCATION_REJECTED",
-                "direct pushes to the canonical branch are not permitted; publish through a ScratchPost session branch.",
+                &format!(
+                    "direct pushes to the canonical branch `{target}` are not permitted; publish through a ScratchPost session branch."
+                ),
             );
         }
         std::env::set_var("SP_MANAGED_GATE", "1");
@@ -468,4 +715,97 @@ pub fn shell_path(master: &Path) -> OsString {
         parts.push(path);
     }
     OsString::from(parts.join(":"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn protected_push_target_catches_refspec_and_direct() {
+        assert_eq!(
+            protected_push_target(&args(&["push", "origin", "main"]), "sp/a/1"),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "-f", "origin", "HEAD:main"]), "sp/a/1"),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "origin", "sp/a/1:master"]), "sp/a/1"),
+            Some("master".to_string())
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "origin", "HEAD"]), "main"),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "origin", "+main"]), "sp/a/1"),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            protected_push_target(
+                &args(&[
+                    "push",
+                    "--force-with-lease",
+                    "origin",
+                    "+HEAD:refs/heads/main"
+                ]),
+                "sp/a/1"
+            ),
+            Some("refs/heads/main".to_string())
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "--all", "origin"]), "sp/a/1"),
+            Some("<all branches>".to_string())
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "--mirror", "origin"]), "sp/a/1"),
+            Some("<all branches>".to_string())
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "origin", "HEAD"]), "sp/a/1"),
+            None
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "origin", "HEAD:feat/x"]), "main"),
+            None
+        );
+        assert_eq!(
+            protected_push_target(&args(&["push", "origin", "sp/a/1:sp/a/1"]), "sp/a/1"),
+            None
+        );
+    }
+
+    #[test]
+    fn forbidden_config_rejects_gate_redirection() {
+        assert!(forbidden_config(&args(&["commit", "-m", "x"])).is_none());
+        assert!(forbidden_config(&args(&["-c", "user.name=a", "commit", "-m", "x"])).is_none());
+        assert!(forbidden_config(&args(&["-c", "commit.gpgsign=false", "commit"])).is_none());
+        assert!(forbidden_config(&args(&["-c", "core.hooksPath=/tmp", "commit"])).is_some());
+        assert!(forbidden_config(&args(&["-ccore.hooksPath=/tmp", "commit"])).is_some());
+        assert!(forbidden_config(&args(&["-c", "safe.bareRepository=all", "commit"])).is_some());
+        assert!(forbidden_config(&args(&["-c", "alias.ci=commit", "ci", "-m", "x"])).is_some());
+        assert!(forbidden_config(&args(&["-c", "include.path=/tmp/cfg", "commit"])).is_some());
+        assert!(forbidden_config(&args(&["--config-env=core.hooksPath=EVIL", "commit"])).is_some());
+        assert!(
+            forbidden_config(&args(&["--config-env", "core.hooksPath=EVIL", "commit"])).is_some()
+        );
+    }
+
+    #[test]
+    fn forbidden_config_write_blocks_hook_redirection() {
+        assert!(
+            forbidden_config_write(&args(&["config", "core.hooksPath", "/tmp/nowhere"])).is_some()
+        );
+        assert!(forbidden_config_write(&args(&["config", "alias.ci", "commit"])).is_some());
+        assert!(forbidden_config_write(&args(&["config", "user.name", "a"])).is_none());
+        assert!(forbidden_config_write(&args(&["config", "core.hooksPath"])).is_none());
+        assert!(forbidden_config_write(&args(&["config", "--get", "core.hooksPath"])).is_none());
+        assert!(forbidden_config_write(&args(&["commit", "-m", "x"])).is_none());
+    }
 }
